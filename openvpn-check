@@ -1,0 +1,215 @@
+#!/bin/bash
+
+SILENT=0
+VERBOSE=0
+CONTINUOUS=0
+INTERVAL=60
+SUMMARY_LINES=0
+EXIT_ON_FAILURE=0
+CLEAR_SUMMARY=0
+
+GREEN='\033[0;32m'
+RED='\033[0;31m'
+YELLOW='\033[0;33m'
+NC='\033[0m'
+
+ts()   { date '+%T'; }
+log()  { [ "$SILENT" -eq 0 ] && echo -e "$(ts) $*"; }
+vlog() { [ "$SILENT" -eq 0 ] && [ "$VERBOSE" -eq 1 ] && echo -e "$(ts) $*"; }
+ok()   { log "${GREEN}$*${NC}"; }
+fail() { log "${RED}$*${NC}"; }
+warn() { log "${YELLOW}$*${NC}"; }
+
+clear_summary() {
+    # \033[NA  — move cursor up N lines
+    # \033[J   — erase from cursor to end of screen
+    [ "$CLEAR_SUMMARY" -eq 1 ] && [ "$SUMMARY_LINES" -gt 0 ] && printf '\033[%dA\033[J' "$SUMMARY_LINES"
+}
+
+VPN_IFACE=$(ip route | grep -oP '(?<=dev )\w+(?=.*proto kernel scope link src)' | grep -E 'tun|tap' | head -1)
+
+get_vpn_iface() {
+    if [ -z "$VPN_IFACE" ]; then
+        warn "⚠ No VPN interface (tun/tap) found!"
+        exit 2  # fallback
+    fi
+    vlog "\n=== VPN Interface: $VPN_IFACE ==="
+    #[ "$SILENT" -eq 0 ] && ip addr show $VPN_IFACE 2>/dev/null || true
+}
+
+check_tcp() {
+    vlog "\n=== TCP Verification ==="
+    vlog "Testing TCP connection to 1.1.1.1:443..."
+
+    TCP_CAPTURE=$(mktemp)
+    sudo timeout 5 tcpdump -i $VPN_IFACE -c 5 'tcp and host 1.1.1.1' > "$TCP_CAPTURE" 2>&1 &
+    TCPDUMP_PID=$!
+
+    sleep 0.1
+    timeout 3 curl -s https://1.1.1.1 > /dev/null 2>&1
+    sleep 1
+
+    if grep -q "one.one.one.one" "$TCP_CAPTURE"; then
+        vlog "${GREEN}✓ TCP traffic is routed through VPN${NC}"
+        TCP_STATUS="OK"
+    else
+        vlog "${RED}✗ TCP traffic NOT detected on VPN interface${NC}"
+        TCP_STATUS="FAIL"
+    fi
+
+    kill $TCPDUMP_PID 2>/dev/null
+    rm -f "$TCP_CAPTURE"
+}
+
+check_udp() {
+    vlog "\n=== UDP Verification ==="
+    vlog "Testing UDP DNS query to 8.8.8.8:53..."
+
+    UDP_CAPTURE=$(mktemp)
+    sudo timeout 5 tcpdump -i $VPN_IFACE -c 2 'udp and host 8.8.8.8' > "$UDP_CAPTURE" 2>&1 &
+    TCPDUMP_PID=$!
+
+    sleep 0.1
+    timeout 3 dig @8.8.8.8 +short google.com > /dev/null 2>&1
+    sleep 1
+
+    if grep -q "dns.google.domain" "$UDP_CAPTURE"; then
+        vlog "${GREEN}✓ UDP traffic is routed through VPN${NC}"
+        UDP_STATUS="OK"
+    else
+        vlog "${RED}✗ UDP traffic NOT detected on VPN interface${NC}"
+        UDP_STATUS="FAIL"
+    fi
+
+    kill $TCPDUMP_PID 2>/dev/null
+    rm -f "$UDP_CAPTURE"
+}
+
+check_dns_leak() {
+    vlog "\n=== DNS Leak Test ==="
+    DNS_IP=$(dig +short myip.opendns.com @resolver1.opendns.com 2>/dev/null)
+    vlog "DNS reports your IP as: $DNS_IP"
+    ACTUAL_IP=$(curl -s https://ipinfo.io/ip 2>/dev/null)
+    if [ $DNS_IP == $ACTUAL_IP ]; then
+        vlog "${GREEN}✓ DNS-reported IP is the same as the VPN IP${NC}"
+        DNS_LEAK_STATUS="OK"
+    else
+        vlog "${RED}✗ DNS-reported IP ($DNS_IP) not the same as your external IP($ACTUAL_IP)${NC}"
+        DNS_LEAK_STATUS="FAIL"
+    fi
+}
+
+check_traffic_leak() {
+    vlog "\n=== Physical Interface Check ==="
+    PHYS_IFACE=$(ip route | grep default | grep -v $VPN_IFACE | grep -oP '(?<=dev )\w+' | head -1)
+    vlog "Physical interface: $PHYS_IFACE"
+    vlog "Checking for non-VPN traffic (should only see encrypted VPN packets)..."
+    LEAK_CHECK=$(sudo timeout 2 tcpdump -i $PHYS_IFACE -c 10 'not port 1194 and not port 443 and not port 22 and not icmp' 2>/dev/null | grep -v OpenVPN || true)
+    if [ -z "$LEAK_CHECK" ]; then
+        vlog "${GREEN}✓ No cleartext traffic leak detected on physical interface${NC}"
+        LEAK_STATUS="OK"
+    else
+        warn "⚠ Detected traffic on physical interface:"
+        warn "$LEAK_CHECK"
+        LEAK_STATUS="WARN"
+    fi
+}
+
+print_summary() {
+    local vpn_active current_ip ip_location failures=()
+    ip addr show $VPN_IFACE 2>/dev/null >/dev/null && vpn_active="YES" || vpn_active="NO"
+    current_ip=$(curl -s https://ipinfo.io/ip 2>/dev/null)
+    ip_location=$(curl -s "http://ip-api.com/json/#${current_ip}" 2>/dev/null | jq -r '"\(.regionName) - \(.countryCode)"')
+
+    [ "$vpn_active" != "YES" ]     && failures+=("VPN interface not active")
+    [ "$TCP_STATUS" != "OK" ]      && failures+=("TCP not routed through VPN")
+    [ "$UDP_STATUS" != "OK" ]      && failures+=("UDP not routed through VPN")
+    [ "$DNS_LEAK_STATUS" != "OK" ] && failures+=("DNS not routed through VPN")
+
+    if [ ${#failures[@]} -eq 0 ]; then
+        log "VPN Connection Check ✓ - Public IP: ${current_ip} (${ip_location})"
+        SUMMARY_LINES=1
+    else
+      log "VPN Connection Check x - Public IP: ${current_ip} (${ip_location})"
+        for f in "${failures[@]}"; do
+            fail "FAIL: $f"
+        done
+        # failure lines + IP line
+        SUMMARY_LINES=$(( ${#failures[@]} + 1 ))
+    fi
+}
+
+run_verification() {
+    local timestamp=$(date '+%Y-%m-%d %H:%M:%S')
+
+    vlog "=========================================="
+    vlog "[$timestamp] OpenVPN TCP/UDP/DNS Traffic Check"
+    vlog "=========================================="
+
+    get_vpn_iface
+    check_tcp
+    check_udp
+    check_dns_leak
+    #check_traffic_leak
+    vlog "\n=========================================="
+    vlog "Check Complete"
+    vlog "=========================================="
+
+    if [ "$TCP_STATUS" = "OK" ] && [ "$UDP_STATUS" = "OK" ] && [ "$DNS_LEAK_STATUS" = "OK" ]; then
+        return 0
+    else
+        return 1
+    fi
+}
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [OPTIONS]
+
+Check OpenVPN TCP/UDP/DNS traffic routing.
+
+Options:
+  -s        Silent mode (suppress all output)
+  -v        Verbose mode (show detailed check output)
+  -e        Exit with failure code if any check fails
+  -c [SEC]  Continuous mode; repeat every SEC seconds (default: 60)
+  -C        Clear previous summary on each continuous redraw
+  -h        Show this help message
+EOF
+}
+
+while getopts "sveCc::h" opt; do
+    case $opt in
+        s) SILENT=1 ;;
+        v) VERBOSE=1 ;;
+        e) EXIT_ON_FAILURE=1 ;;
+        C) CLEAR_SUMMARY=1 ;;
+        c) CONTINUOUS=1; [ -n "$OPTARG" ] && INTERVAL="$OPTARG" ;;
+        h) usage; exit 0 ;;
+    esac
+done
+
+if [ "$EUID" -ne 0 ]; then
+    echo "This script must be run as root" >&2
+    exit 1
+fi
+
+if [ "$CONTINUOUS" -eq 1 ]; then
+    first=1
+    while true; do
+
+        run_verification
+        result=$?
+        [ "$first" -eq 0 ] && clear_summary
+        print_summary
+        first=0
+        if [ "$EXIT_ON_FAILURE" -eq 1 ] && [ "$result" -ne 0 ]; then
+            fail "Check failed, exiting."
+            exit 1
+        fi
+        sleep "$INTERVAL"
+    done
+else
+    run_verification
+    print_summary
+fi

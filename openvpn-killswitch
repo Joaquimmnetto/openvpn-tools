@@ -1,0 +1,74 @@
+#!/bin/bash
+# vpn-killswitch.sh - Killswitch that only kills, never starts.
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") <process_name>
+
+Kill a process when a VPN leak is detected. Never starts the process — only monitors and kills.
+
+Arguments:
+  process_name   Name of the process to monitor and kill on VPN failure
+
+Options:
+  -h, --help     Show this help message
+
+Examples:
+  $(basename "$0") transmission-gtk
+  $(basename "$0") qbittorrent
+EOF
+}
+
+if [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+    usage
+    exit 0
+fi
+
+PROCESS_NAME=$1
+CHECK_SCRIPT="openvpn-check"
+CHECK_INTERVAL=2
+WAS_RUNNING=false
+
+if [ -z "$PROCESS_NAME" ]; then
+    usage
+    exit 1
+fi
+
+if [ "$EUID" -ne 0 ]; then
+    echo "Error: this script must be run as root (use sudo)"
+    exit 1
+fi
+
+echo "$(date '+%T') - 🛡️ Killswitch active for: $PROCESS_NAME"
+echo "$(date '+%T') - Waiting for '$PROCESS_NAME' to be started manually..."
+
+while true; do
+    # Check if the process is currently running
+    if pgrep "$PROCESS_NAME" > /dev/null; then
+        
+        # If this is the first time we've seen it alive, print the message
+        if [ "$WAS_RUNNING" = false ]; then
+            echo "$(date '+%T') - [✓] Process '$PROCESS_NAME' detected. Monitoring active."
+            WAS_RUNNING=true
+        fi
+
+        # Perform the VPN health check
+        CHECK_OUTPUT=$($CHECK_SCRIPT 2>&1)
+        CHECK_STATUS=$?
+        if [ $CHECK_STATUS -ne 0 ]; then
+            echo "$(date '+%T') - [!] Killing $PROCESS_NAME"
+            echo "$CHECK_OUTPUT"
+            pkill -9 "$PROCESS_NAME"
+            echo "$(date '+%T') - Process terminated. Protection engaged."
+            # Reset state so it can wait for a manual restart
+            WAS_RUNNING=false
+        fi
+    else
+        # If the process was running but is now gone (manually closed or killed)
+        if [ "$WAS_RUNNING" = true ]; then
+            echo "$(date '+%T') - Process '$PROCESS_NAME' stopped. Returning to wait mode."
+            WAS_RUNNING=false
+        fi
+    fi
+    sleep $CHECK_INTERVAL
+done

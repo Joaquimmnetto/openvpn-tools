@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+log() { echo "$(date '+%T') - $*"; }
+
+# ── Constants ─────────────────────────────────────────────────────────────────
+
+readonly PING_COUNT=2
+readonly PING_TIMEOUT_MS=500
+readonly TUNNEL_LOG_DIR="/var/log"
+readonly UNREACHABLE_LATENCY=999999
+
+# ── Usage ─────────────────────────────────────────────────────────────────────
+
+print_usage() {
+    cat <<EOF
+Usage: $(basename "$0") -f <folder> -p <prefix> -c <credentials> [options]
+
+  -f, --folder     Directory containing .ovpn config files
+  -p, --prefix     Filename prefix to filter configs (e.g. "us-")
+  -c, --creds      Path to OpenVPN credentials file (username/password, one per line)
+  -P, --protocol   Protocol to use: udp (default) or tcp
+  -n, --no-connect Benchmark servers without connecting
+  -h, --help       Show this help
+
+Examples:
+  $(basename "$0") -f /etc/openvpn/configs -p "us-" -c /etc/openvpn/auth.txt
+  $(basename "$0") -f ~/vpn -p "proton-" -c ~/vpn/creds.txt --no-connect
+  $(basename "$0") -f ~/vpn -p "proton-" -c ~/vpn/creds.txt --protocol tcp
+EOF
+    exit 1
+}
+
+# ── Argument parsing ──────────────────────────────────────────────────────────
+
+parse_arguments() {
+    FOLDER="/etc/openvpn/nord_ovpn"
+    PREFIX=""
+    CREDENTIALS_FILE="/etc/openvpn/nord_auth"
+    SHOULD_CONNECT=true
+    PROTOCOL="udp"
+
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            -f|--folder)      FOLDER="$2";             shift 2 ;;
+            -p|--prefix)      PREFIX="$2";             shift 2 ;;
+            -c|--creds)       CREDENTIALS_FILE="$2";   shift 2 ;;
+            -P|--protocol)    PROTOCOL="$2";           shift 2 ;;
+            -n|--no-connect)  SHOULD_CONNECT=false;    shift   ;;
+            -h|--help)        print_usage ;;
+            *)                echo "Unknown option: $1"; print_usage ;;
+        esac
+    done
+}
+
+validate_arguments() {
+    [[ -z "$FOLDER"           ]] && { echo "Error: --folder is required";      print_usage; }
+    [[ -z "$PREFIX"           ]] && { echo "Error: --prefix is required";      print_usage; }
+    [[ -z "$CREDENTIALS_FILE" ]] && { echo "Error: --creds is required";       print_usage; }
+    [[ -d "$FOLDER"           ]] || { echo "Error: '$FOLDER' is not a directory."; exit 1; }
+    [[ -f "$CREDENTIALS_FILE" ]] || { echo "Error: credentials file '$CREDENTIALS_FILE' not found."; exit 1; }
+    [[ "$PROTOCOL" == "udp" || "$PROTOCOL" == "tcp" ]] || { echo "Error: --protocol must be 'udp' or 'tcp'"; exit 1; }
+}
+
+# ── Config discovery ──────────────────────────────────────────────────────────
+
+find_config_files() {
+    local folder="$1" prefix="$2"
+    find "$folder" -maxdepth 1 -name "${prefix}*.ovpn" | sort
+}
+
+parse_remote_host() {
+    local config_file="$1"
+    grep -m1 '^remote ' "$config_file" 2>/dev/null | awk '{print $2}' | tr -d '\r' || true
+}
+
+detect_protocol() {
+    local config_file="$1"
+    local filename proto
+
+    filename=$(basename "$config_file")
+    proto=$(grep -m1 '^proto ' "$config_file" 2>/dev/null | awk '{print tolower($2)}' | tr -d '\r' || true)
+
+    [[ "$proto" == "tcp-client" ]] && proto="tcp"
+
+    if [[ -z "$proto" ]]; then
+        if echo "$filename" | grep -qiE '(^|[._-])tcp([._-]|$)'; then
+            proto="tcp"
+        elif echo "$filename" | grep -qiE '(^|[._-])udp([._-]|$)'; then
+            proto="udp"
+        fi
+    fi
+
+    echo "${proto:-unknown}"
+}
+
+index_configs_by_host() {
+    local -n tcp_map=$1
+    local -n udp_map=$2
+    shift 2
+    local configs=("$@")
+
+    for config_file in "${configs[@]}"; do
+        local host proto
+
+        host=$(parse_remote_host "$config_file")
+        if [[ -z "$host" ]]; then
+            log "Skipping $(basename "$config_file") — no 'remote' directive found."
+            continue
+        fi
+
+        proto=$(detect_protocol "$config_file")
+        case "$proto" in
+            tcp) tcp_map["$host"]="$config_file" ;;
+            udp) udp_map["$host"]="$config_file" ;;
+            *)   log "Skipping $(basename "$config_file") — could not detect protocol." ;;
+        esac
+    done
+}
+
+collect_unique_hosts() {
+    local -n tcp_map=$1
+    local -n udp_map=$2
+    local -n out_hosts=$3
+
+    for host in "${!tcp_map[@]}" "${!udp_map[@]}"; do
+        out_hosts["$host"]=1
+    done
+}
+
+# ── Benchmarking ──────────────────────────────────────────────────────────────
+
+parse_avg_latency_from_fping_line() {
+    local line="$1"
+    # Extract the middle value from "min/avg/max = x/y/z"
+    echo "$line" | grep -oE '[0-9]+\.[0-9]+/[0-9]+\.[0-9]+/[0-9]+\.[0-9]+' | cut -d'/' -f2
+}
+
+find_best_server() {
+    local -n hosts=$1
+    local host_list=("${!hosts[@]}")
+    local best_host="" best_latency="$UNREACHABLE_LATENCY"
+
+    local fping_output
+    fping_output=$(fping -c "$PING_COUNT" -q -t "$PING_TIMEOUT_MS" "${host_list[@]}" 2>&1 || true)
+
+    while IFS= read -r line; do
+        local host latency
+        host=$(awk '{print $1}' <<< "$line")
+        latency=$(parse_avg_latency_from_fping_line "$line")
+
+        [[ -z "$latency" ]] && continue
+
+        if awk "BEGIN { exit !($latency < $best_latency) }"; then
+            best_latency="$latency"
+            best_host="$host"
+        fi
+    done <<< "$fping_output"
+
+    echo "$best_host"
+}
+
+# ── Connection ────────────────────────────────────────────────────────────────
+
+require_root() {
+    if [[ $EUID -ne 0 ]]; then
+        echo "OpenVPN requires root privileges. Please run this script as root"
+        exit 1
+    fi
+}
+
+stop_existing_tunnels() {
+    if pgrep -x openvpn &>/dev/null; then
+        log "Stopping existing OpenVPN processes..."
+        pkill -TERM openvpn || true
+        sleep 2
+    fi
+}
+
+start_tunnel() {
+    local protocol="$1"
+    local config_file="$2"
+    local tun_device="$3"
+    local log_file="${TUNNEL_LOG_DIR}/openvpn-${protocol}.log"
+
+    log "Starting ${protocol^^} tunnel on ${tun_device}..."
+    openvpn \
+        --config         "$config_file"      \
+        --auth-user-pass "$CREDENTIALS_FILE" \
+        --dev            "$tun_device"       \
+        --daemon         "vpn-${protocol}"   \
+        --log            "$log_file"         \
+        --connect-retry  5                   \
+        --connect-retry-max 3
+
+    log "Log: $log_file"
+}
+
+connect_to_best_server() {
+    local protocol="$1"
+    local config="$2"
+
+    require_root
+    stop_existing_tunnels
+
+    log "Connecting via ${protocol^^}..."
+    start_tunnel "$protocol" "$config" tun0
+
+    log "Tunnel is running as a daemon."
+    log "${protocol^^} → tun0  |  log: ${TUNNEL_LOG_DIR}/openvpn-${protocol}.log"
+    log "To disconnect from the VPN, stop this application (Ctrl+C)"
+}
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+
+connect() {
+    parse_arguments "$@"
+    validate_arguments
+
+    mapfile -t config_files < <(find_config_files "$FOLDER" "$PREFIX")
+    [[ ${#config_files[@]} -eq 0 ]] && {
+        echo "Error: No .ovpn files found in '$FOLDER' matching prefix '${PREFIX}'."
+        exit 1
+    }
+    log "Found ${#config_files[@]} config file(s) matching '${PREFIX}*.ovpn'."
+
+    declare -A tcp_configs udp_configs
+    index_configs_by_host tcp_configs udp_configs "${config_files[@]}"
+
+    local -n proto_configs="${PROTOCOL}_configs"
+
+    [[ ${#proto_configs[@]} -eq 0 ]] && {
+        echo "Error: No ${PROTOCOL^^} configs found in '${FOLDER}'."
+        exit 1
+    }
+    log "Unique ${PROTOCOL^^} servers: ${#proto_configs[@]}"
+    log "Benchmarking servers (${PING_COUNT} pings each)..."
+    best_host=$(find_best_server proto_configs)
+
+    [[ -z "$best_host" ]] && { echo "Error: No reachable servers found."; exit 1; }
+
+    log "Best server : $best_host"
+
+    local config="${proto_configs[$best_host]:-}"
+    [[ -z "$config" ]] && { log "Error: No ${PROTOCOL^^} config found for $best_host."; exit 1; }
+
+    log "${PROTOCOL^^} config: $config"
+
+    if [[ "$SHOULD_CONNECT" == false ]]; then
+        log "(--no-connect set — exiting without connecting.)"
+        exit 0
+    fi
+
+    connect_to_best_server "$PROTOCOL" "$config"
+    openvpn_stop() {
+       log "Shutting down... killing openvpn."
+       pkill openvpn
+       exit
+    } 
+    trap openvpn_stop SIGINT SIGTERM EXIT
+    log "Waiting for openvpn IP routing to be in effect"
+    sleep 2 
+}
+
+connect "$@"
+openvpn-killswitch transmission &
+printf "\n\n"
+openvpn-check -c 30
+
+

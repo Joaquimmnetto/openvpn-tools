@@ -1,0 +1,31 @@
+#!/bin/bash
+# Returns 0 if VPN is safe, 1 if leaking/down.
+
+TEST_TARGET="8.8.8.8"
+VPN_IFACE=$(ip route show 0.0.0.0/1 | grep -Po '(?<=dev )\S+')
+
+# 1. Interface Check
+if ! ip link show "$VPN_IFACE" > /dev/null 2>&1; then
+    echo "VPN interface '$VPN_IFACE' not found."
+    exit 1
+fi
+
+# 2. Split-Default Routing Audit
+# Both halves of the internet must be bound to the tunnel.
+ROUTE_LO=$(ip route show 0.0.0.0/1 | grep -c "dev $VPN_IFACE")
+ROUTE_HI=$(ip route show 128.0.0.0/1 | grep -c "dev $VPN_IFACE")
+
+if [ "$ROUTE_LO" -eq 0 ] || [ "$ROUTE_HI" -eq 0 ]; then
+    echo "Split-default routing not properly configured. Routes found: ${ROUTE_LO}, ${ROUTE_HI}"
+    exit 1
+fi
+
+# 3. Layer 4 Heartbeat
+# Forcing ping through the tunnel to ensure it's not a 'zombie' connection.
+if ! ping -I "$VPN_IFACE" -c 1 -W 1 "$TEST_TARGET" > /dev/null 2>&1; then
+    echo "VPN heartbeat failed. Unable to ping $TEST_TARGET through $VPN_IFACE."
+    exit 1
+fi
+
+# All checks passed
+exit 0
